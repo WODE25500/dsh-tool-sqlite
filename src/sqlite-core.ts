@@ -11,13 +11,34 @@
  * - 路径边界：所有数据库路径解析后必须位于工作区内。
  */
 
+import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { statSync } from 'node:fs'
-import { join, resolve, relative, extname } from 'node:path'
-import { readdirSync } from 'node:fs'
+import { readdirSync, realpathSync, statSync } from 'node:fs'
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { deserialize, serialize } from 'node:v8'
 
 export const MAX_ROWS = 500
 export const DEFAULT_ROWS = 100
+export const QUERY_TIMEOUT_MS = 5000
+
+const QUERY_WORKER_PATH = fileURLToPath(
+  new URL(`./sqlite-query-worker${extname(fileURLToPath(import.meta.url))}`, import.meta.url),
+)
+const QUERY_WORKER_ARGS =
+  extname(QUERY_WORKER_PATH) === '.ts'
+    ? ['--experimental-strip-types', QUERY_WORKER_PATH]
+    : [QUERY_WORKER_PATH]
+const QUERY_WORKER_MAX_BUFFER = 64 * 1024 * 1024
 
 export interface SqliteListArgs {
   dir?: string
@@ -55,27 +76,61 @@ export function isReadonlySql(sql: string): boolean {
   return READONLY_PREFIXES.some((p) => head === p || head.startsWith(p + ' '))
 }
 
+function isPathWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate)
+  return (
+    rel === '' ||
+    (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep))
+  )
+}
+
+/** 通过 realpath 解析最深的已存在祖先，再拼回尚不存在的尾部。 */
+function resolveThroughExistingAncestor(target: string): string {
+  const missing: string[] = []
+  let candidate = target
+  while (true) {
+    try {
+      return resolve(realpathSync.native(candidate), ...missing)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw error
+      }
+      const parent = dirname(candidate)
+      if (parent === candidate) {
+        return target
+      }
+      missing.unshift(basename(candidate))
+      candidate = parent
+    }
+  }
+}
+
+function resolvePathWithinWorkspace(workspace: string, input: string, label: string): string {
+  const lexicalRoot = resolve(workspace)
+  const abs = resolve(lexicalRoot, input)
+  if (!isPathWithin(lexicalRoot, abs)) {
+    throw new Error(`sqlite: ${label}超出工作区: ${input}`)
+  }
+  const realRoot = resolveThroughExistingAncestor(lexicalRoot)
+  const realAbs = resolveThroughExistingAncestor(abs)
+  if (!isPathWithin(realRoot, realAbs)) {
+    throw new Error(`sqlite: ${label}超出工作区: ${input}`)
+  }
+  return abs
+}
+
 /** 确保路径位于工作区目录内；非法路径直接抛错。 */
 export function resolveDbPath(workspace: string, db: string): string {
   if (!db || typeof db !== 'string') {
     throw new Error('sqlite: db 参数不能为空')
   }
-  const abs = resolve(workspace, db)
-  const rel = relative(resolve(workspace), abs)
-  if (rel.startsWith('..') || (rel !== '' && rel.startsWith('..' + '\\')) || rel.startsWith('..' + '/')) {
-    throw new Error(`sqlite: 数据库路径超出工作区: ${db}`)
-  }
-  return abs
+  return resolvePathWithinWorkspace(workspace, db, '数据库路径')
 }
 
 /** 扫描工作区（一层递归）内所有 sqlite 数据库文件。 */
 export function listDatabases(workspace: string, dir?: string): string[] {
-  const root = resolve(workspace, dir ?? '.')
-  const abs = resolve(workspace, root)
-  const rel = relative(resolve(workspace), abs)
-  if (rel.startsWith('..') || rel.startsWith('..' + '\\') || rel.startsWith('..' + '/')) {
-    throw new Error(`sqlite: 目录超出工作区: ${dir}`)
-  }
+  const abs = resolvePathWithinWorkspace(workspace, dir ?? '.', '目录')
   const exts = new Set(['.db', '.sqlite', '.sqlite3', '.db3'])
   const found: string[] = []
   const scan = (d: string, depth: number) => {
@@ -100,12 +155,16 @@ export function listDatabases(workspace: string, dir?: string): string[] {
   return found.sort()
 }
 
-function openDb(absPath: string): DatabaseSync {
+function assertDbExists(absPath: string): void {
   try {
     statSync(absPath)
   } catch {
     throw new Error(`sqlite: 数据库文件不存在: ${absPath}`)
   }
+}
+
+function openDb(absPath: string): DatabaseSync {
+  assertDbExists(absPath)
   // readOnly: true —— 写语句在此被 SQLite 拒绝（“attempt to write a readonly database”）。
   return new DatabaseSync(absPath, { readOnly: true })
 }
@@ -149,6 +208,7 @@ export function queryRows(
   sql: string,
   params: unknown[] = [],
   limit = DEFAULT_ROWS,
+  timeoutMs = QUERY_TIMEOUT_MS,
 ): { columns: string[]; rows: unknown[][]; truncated: boolean } {
   if (!isReadonlySql(sql)) {
     throw new Error(
@@ -156,18 +216,35 @@ export function queryRows(
     )
   }
   const cap = Math.max(1, Math.min(limit, MAX_ROWS))
-  const db = openDb(absPath)
-  try {
-    // prepare 只编译第一条语句：多语句输入在此会被 SQLite 拒绝
-    const stmt = db.prepare(sql)
-    const all = stmt.all(...(params as never[])) as Record<string, unknown>[]
-    const columns = stmt.columns().map((c) => c.name)
-    const truncated = all.length > cap
-    const rows = all.slice(0, cap).map((r) => columns.map((c) => r[c] ?? null))
-    return { columns, rows, truncated }
-  } finally {
-    db.close()
+  assertDbExists(absPath)
+  const effectiveTimeout = Math.max(1, Math.floor(timeoutMs))
+  const result = spawnSync(process.execPath, QUERY_WORKER_ARGS, {
+    input: serialize({ absPath, sql, params, cap }),
+    timeout: effectiveTimeout,
+    killSignal: 'SIGKILL',
+    maxBuffer: QUERY_WORKER_MAX_BUFFER,
+  })
+  const timeoutError = result.error as NodeJS.ErrnoException | undefined
+  if (timeoutError?.code === 'ETIMEDOUT') {
+    throw new Error(`sqlite: 查询超时（${effectiveTimeout}ms）`)
   }
+  if (result.error) {
+    throw result.error
+  }
+  if (!result.stdout || result.stdout.length === 0) {
+    const detail = result.stderr?.toString('utf8').trim()
+    throw new Error(`sqlite: 查询进程异常退出${detail ? `: ${detail}` : ''}`)
+  }
+  const response = deserialize(result.stdout) as
+    | { ok: true; value: { columns: string[]; rows: unknown[][]; truncated: boolean } }
+    | { ok: false; error: { name: string; message: string; stack?: string } }
+  if (!response.ok) {
+    const error = new Error(response.error.message)
+    error.name = response.error.name
+    if (response.error.stack) error.stack = response.error.stack
+    throw error
+  }
+  return response.value
 }
 
 /** 标识符加引号，防止注入（仅用于表名/列名包装）。 */

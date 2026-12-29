@@ -13,6 +13,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
+  QUERY_TIMEOUT_MS,
   listDatabases,
   listTables,
   queryRows,
@@ -165,7 +166,7 @@ export function apply(ctx: Context): void {
         const head = JSON.stringify({ columns, rows })
         return truncated ? head + `\n(结果超过上限，已截断为 ${rows.length} 行)` : head
       },
-      timeoutMs: 5000,
+      timeoutMs: QUERY_TIMEOUT_MS,
     }),
   )
 
